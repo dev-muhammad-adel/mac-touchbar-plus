@@ -207,52 +207,46 @@ pub fn get_env_from_session(user: &str, leader_pid: u32) -> HashMap<String, Stri
         }
     }
     
-    // Fallback 7: HYPRLAND_INSTANCE_SIGNATURE fallback (only for Hyprland)
-    if !env.contains_key("HYPRLAND_INSTANCE_SIGNATURE") {
-        // Only do this fallback if XDG_CURRENT_DESKTOP is set to Hyprland
-        if let Some(current_desktop) = env.get("XDG_CURRENT_DESKTOP") {
-            if current_desktop.to_lowercase() == "hyprland" {
-                if let Some(xdg_runtime) = env.get("XDG_RUNTIME_DIR") {
-                    let xdg_runtime = xdg_runtime.clone(); // Clone to avoid borrow conflict
-                    let hypr_dir = format!("{}/hypr", xdg_runtime);
-                    
-                    // Look for hypr directory and get the instance signature from subdirectory names
-                    if let Ok(entries) = fs::read_dir(&hypr_dir) {
-                        let mut instances = Vec::new();
-                        
-                        for entry in entries {
-                            if let Ok(entry) = entry {
-                                let file_name = entry.file_name();
-                                if let Some(name) = file_name.to_str() {
-                                    // Check if this is a directory (Hyprland instance directories)
-                                    if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                                        // Get metadata to sort by modification time
-                                        if let Ok(metadata) = entry.metadata() {
-                                            if let Ok(modified) = metadata.modified() {
-                                                instances.push((name.to_string(), modified));
-                                            } else {
-                                                instances.push((name.to_string(), std::time::SystemTime::UNIX_EPOCH));
-                                            }
-                                        } else {
-                                            instances.push((name.to_string(), std::time::SystemTime::UNIX_EPOCH));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        
-                        // Sort by modification time (most recent first) and take the first one
-                        instances.sort_by(|a, b| b.1.cmp(&a.1));
-                        
-                        if let Some((instance_signature, _)) = instances.first() {
-                            env.insert("HYPRLAND_INSTANCE_SIGNATURE".to_string(), instance_signature.clone());
-                        }
+    // Fallback 7: HYPRLAND_INSTANCE_SIGNATURE fallback.
+    // When Hyprland is started by a session manager such as uwsm, it runs as a
+    // systemd user unit outside the login session's process tree, so neither
+    // HYPRLAND_INSTANCE_SIGNATURE nor XDG_CURRENT_DESKTOP reach the env walk
+    // above. Detect Hyprland by a live instance socket instead, unless another
+    // desktop is explicitly set, and pick the newest live instance (stale
+    // directories survive a compositor crash).
+    let desktop_is_other = env
+        .get("XDG_CURRENT_DESKTOP")
+        .map_or(false, |d| d.to_lowercase() != "hyprland");
+    if !env.contains_key("HYPRLAND_INSTANCE_SIGNATURE") && !desktop_is_other {
+        if let Some(xdg_runtime) = env.get("XDG_RUNTIME_DIR").cloned() {
+            let hypr_dir = format!("{}/hypr", xdg_runtime);
+            let mut newest: Option<(std::time::SystemTime, String)> = None;
+            if let Ok(entries) = fs::read_dir(&hypr_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() || !path.join(".socket2.sock").exists() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                        continue;
+                    };
+                    let modified = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    if newest.as_ref().map_or(true, |(t, _)| modified > *t) {
+                        newest = Some((modified, name));
                     }
                 }
             }
+            if let Some((_, signature)) = newest {
+                env.insert("HYPRLAND_INSTANCE_SIGNATURE".to_string(), signature);
+                env.entry("XDG_CURRENT_DESKTOP".to_string())
+                    .or_insert_with(|| "Hyprland".to_string());
+            }
         }
     }
-    
+
     // Fallback: Set GNOME_DESKTOP_SESSION_ID if we detect GNOME from other variables
     if !env.contains_key("GNOME_DESKTOP_SESSION_ID") {
         if let Some(desktop_session) = env.get("DESKTOP_SESSION") {
